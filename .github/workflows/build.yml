@@ -3,8 +3,6 @@ name: build
 on:
   push:
     tags: ["v*"]
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       platform:
@@ -22,34 +20,8 @@ permissions:
   contents: write
 
 jobs:
-  sync-upstream:
-    name: Sync upstream daily
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: main
-
-      - name: Fetch upstream
-        run: |
-          git remote add upstream https://github.com/cv-superding/WorkBuddy-Switch2api.git
-          git fetch upstream --tags --prune
-
-      - name: Merge upstream/main into main
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout main
-          git merge --no-edit upstream/main
-
-      - name: Push synced main
-        run: git push origin main
-
   select-matrix:
     name: Select platforms
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set.outputs.matrix }}
