@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use crate::modules::edition::Edition;
+
 // macOS 的 app 路径解析收敛在本模块内（`macos_workbuddy_app_path_*`），不再回引 auth_file。
 #[cfg(not(target_os = "macos"))]
 use crate::modules::auth_file;
@@ -84,7 +86,11 @@ pub(crate) fn run_cmd_timeout(program: &str, args: &[&str], timeout_secs: u64) -
 
 fn image_stem(name: &str) -> &str {
     let name = name.trim();
-    if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+    // 用字节比较而不是 `name[name.len() - 4..]`：进程名/路径可能是 lossy 解码后的
+    // 非 ASCII 文本（含 U+FFFD 等多字节字符），按字节切片会落在字符内部直接 panic。
+    // 末 4 字节若等于 ASCII ".exe"，则 `len - 4` 必然是字符边界，可安全回切。
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
         name[..name.len() - 4].trim()
     } else {
         name
@@ -188,31 +194,33 @@ fn windows_fallback_exe_candidates(
         }
     };
     let mut push_win_dir = |parts: &[&str]| {
-        let mut wb = parts.to_vec();
-        wb.push("WorkBuddy.exe");
-        push(windows_path(&wb));
-        // 5.13.1 起主程序可能叫 WorkBuddy-app.exe（启动器仍在，所以放后面兜底）
-        let mut wb_app = parts.to_vec();
-        wb_app.push("WorkBuddy-app.exe");
-        push(windows_path(&wb_app));
-        let mut cb = parts.to_vec();
-        cb.push("CodeBuddy.exe");
-        push(windows_path(&cb));
-        let mut cb_app = parts.to_vec();
-        cb_app.push("CodeBuddy-app.exe");
-        push(windows_path(&cb_app));
+        for name in [
+            "WorkBuddy.exe",
+            "WorkBuddy-app.exe",
+            "WorkBuddyAI.exe",
+            "WorkBuddyAI-app.exe",
+            "CodeBuddy.exe",
+            "CodeBuddy-app.exe",
+        ] {
+            let mut candidate = parts.to_vec();
+            candidate.push(name);
+            push(windows_path(&candidate));
+        }
     };
 
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
         push_win_dir(&[local, "Programs", "WorkBuddy"]);
+        push_win_dir(&[local, "Programs", "WorkBuddyAI"]);
         push_win_dir(&[local, "Programs", "CodeBuddy"]);
     }
     if let Some(pf) = program_files.map(str::trim).filter(|s| !s.is_empty()) {
         push_win_dir(&[pf, "WorkBuddy"]);
+        push_win_dir(&[pf, "WorkBuddyAI"]);
         push_win_dir(&[pf, "CodeBuddy"]);
     }
     if let Some(pf86) = program_files_x86.map(str::trim).filter(|s| !s.is_empty()) {
         push_win_dir(&[pf86, "WorkBuddy"]);
+        push_win_dir(&[pf86, "WorkBuddyAI"]);
         push_win_dir(&[pf86, "CodeBuddy"]);
     }
 
@@ -240,10 +248,20 @@ fn windows_fallback_exe_candidates(
                 "AppData",
                 "Local",
                 "Programs",
+                "WorkBuddyAI",
+            ]);
+            push_win_dir(&[
+                &root,
+                "Users",
+                user,
+                "AppData",
+                "Local",
+                "Programs",
                 "CodeBuddy",
             ]);
         }
         push_win_dir(&[&root, "Program Files", "WorkBuddy"]);
+        push_win_dir(&[&root, "Program Files", "WorkBuddyAI"]);
         push_win_dir(&[&root, "Program Files", "CodeBuddy"]);
     }
     out
@@ -395,6 +413,20 @@ fn is_workbuddy_exe_file_name(path: &Path) -> bool {
     is_workbuddy_image_name(&owned)
 }
 
+/// Whether an executable path belongs to the requested WorkBuddy edition.
+/// The shared discovery cache can contain either edition, so launchers must filter it.
+fn is_edition_workbuddy_exe_name(name: &str, edition: Edition) -> bool {
+    let stem = image_stem(image_name_from_path_str(name)).to_ascii_lowercase();
+    match edition {
+        Edition::Domestic => matches!(stem.as_str(), "workbuddy" | "workbuddy-app"),
+        Edition::International => matches!(stem.as_str(), "workbuddyai" | "workbuddyai-app"),
+    }
+}
+
+fn is_edition_workbuddy_exe_path(path: &Path, edition: Edition) -> bool {
+    is_edition_workbuddy_exe_name(&path.to_string_lossy(), edition)
+}
+
 #[cfg(target_os = "windows")]
 fn is_existing_workbuddy_exe(path: &Path) -> bool {
     path.is_file() && is_workbuddy_exe_file_name(path) && !is_staging_version_path(path)
@@ -415,9 +447,14 @@ fn persist_workbuddy_exe(path: &Path) {
 /// Windows：执行 PowerShell 并取 stdout。
 #[cfg(target_os = "windows")]
 pub(crate) fn ps_output(script: &str, timeout_secs: u64) -> Option<String> {
+    // Windows PowerShell 5.1 重定向 stdout 时默认用系统 OEM 代码页（简中为 GBK），
+    // 中文进程名/路径会被 from_utf8_lossy 解成 U+FFFD。先切换子进程输出编码为 UTF-8。
+    let wrapped = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
+    );
     let out = run_cmd_timeout(
         "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &["-NoProfile", "-NonInteractive", "-Command", &wrapped],
         timeout_secs,
     )?;
     Some(String::from_utf8_lossy(&out.stdout).to_string())
@@ -501,11 +538,26 @@ fn windows_running_workbuddy_exe() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_running_workbuddy_exe_for(edition: Edition) -> Option<PathBuf> {
+    let script = "Get-Process -ErrorAction SilentlyContinue | \
+         ForEach-Object { $p = ''; try { $p = $_.Path } catch {}; '{0}|{1}|{2}' -f $_.Id, $_.ProcessName, $p }";
+    let stdout = ps_output(script, 5)?;
+    for row in filter_windows_workbuddy_rows(&parse_windows_process_rows(&stdout)) {
+        if let Some(path) = row.exe_path {
+            if is_existing_workbuddy_exe(&path) && is_edition_workbuddy_exe_path(&path, edition) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
 fn windows_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$appNames = @('WorkBuddy.exe','WorkBuddy-app.exe','CodeBuddy.exe','CodeBuddy-app.exe')
+$appNames = @('WorkBuddy.exe','WorkBuddy-app.exe','WorkBuddyAI.exe','WorkBuddyAI-app.exe','CodeBuddy.exe','CodeBuddy-app.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -669,6 +721,50 @@ pub fn windows_workbuddy_exe_path() -> Option<PathBuf> {
         if is_existing_workbuddy_exe(&p) {
             persist_workbuddy_exe(&p);
             return Some(p);
+        }
+    }
+    None
+}
+
+/// Windows：按版本查找可执行文件，不复用另一版本的路径缓存。
+#[cfg(target_os = "windows")]
+pub fn windows_workbuddy_exe_path_for(edition: Edition) -> Option<PathBuf> {
+    if let Some(path) = windows_running_workbuddy_exe_for(edition) {
+        persist_workbuddy_exe(&path);
+        return Some(path);
+    }
+
+    if let Some(cached) = config::load_workbuddy_exe_cache() {
+        if is_existing_workbuddy_exe(&cached) && is_edition_workbuddy_exe_path(&cached, edition) {
+            return Some(cached);
+        }
+    }
+
+    for path in windows_registry_exe_candidates()
+        .into_iter()
+        .chain(windows_versioned_exe_candidates())
+    {
+        if is_existing_workbuddy_exe(&path) && is_edition_workbuddy_exe_path(&path, edition) {
+            persist_workbuddy_exe(&path);
+            return Some(path);
+        }
+    }
+
+    let local = std::env::var("LOCALAPPDATA").ok();
+    let pf = std::env::var("PROGRAMFILES").ok();
+    let pf86 = std::env::var("PROGRAMFILES(X86)").ok();
+    let user = std::env::var("USERNAME").ok();
+    let drives = existing_windows_drives();
+    for path in windows_fallback_exe_candidates(
+        local.as_deref(),
+        pf.as_deref(),
+        pf86.as_deref(),
+        user.as_deref(),
+        &drives,
+    ) {
+        if is_existing_workbuddy_exe(&path) && is_edition_workbuddy_exe_path(&path, edition) {
+            persist_workbuddy_exe(&path);
+            return Some(path);
         }
     }
     None
@@ -1262,7 +1358,7 @@ pub fn launch_workbuddy(progress: Option<&dyn Fn(&str)>) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
         let _ = progress;
-        let app = auth_file::workbuddy_app_path();
+        let app = auth_file::workbuddy_app_path_for(Edition::Domestic);
         #[cfg(target_os = "windows")]
         {
             let exe = if app
@@ -1369,6 +1465,45 @@ mod tests {
     }
 
     #[test]
+    fn edition_executable_filter_keeps_domestic_and_international_paths_separate() {
+        let domestic = Path::new(r"C:\WorkBuddy\versions\5.13.1\WorkBuddy-app.exe");
+        let international = Path::new(r"D:\WorkBuddyAI\versions\5.13.1\WorkBuddyAI-app.exe");
+        assert!(is_edition_workbuddy_exe_path(domestic, Edition::Domestic));
+        assert!(!is_edition_workbuddy_exe_path(domestic, Edition::International));
+        assert!(is_edition_workbuddy_exe_path(international, Edition::International));
+        assert!(!is_edition_workbuddy_exe_path(international, Edition::Domestic));
+    }
+
+    #[test]
+    fn versioned_install_candidates_are_filtered_by_edition_before_launch() {
+        let domestic_root = VersionedInstallFixture::new();
+        let international_root = VersionedInstallFixture::new();
+        let domestic = domestic_root.executable("5.13.1", "WorkBuddy-app.exe");
+        let international = international_root.executable("5.13.1", "WorkBuddyAI-app.exe");
+        let candidates = windows_versioned_exe_candidates_in(&[
+            domestic_root.0.clone(),
+            international_root.0.clone(),
+        ]);
+
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|path| is_edition_workbuddy_exe_path(path, Edition::Domestic))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![domestic]
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|path| is_edition_workbuddy_exe_path(path, Edition::International))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![international]
+        );
+    }
+
+    #[test]
     fn self_image_names_are_detected() {
         assert!(is_self_image_name("workbuddy-switch"));
         assert!(is_self_image_name("workbuddy-switch.exe"));
@@ -1408,6 +1543,22 @@ mod tests {
             "workbuddy-switch.exe"
         )));
         assert!(!is_workbuddy_exe_file_name(Path::new("Uninstall.exe")));
+    }
+
+    #[test]
+    fn non_ascii_lossy_names_do_not_panic_in_image_stem() {
+        // 回归：GBK 进程名 "CTM工具" 经 from_utf8_lossy 变成 "CTM����"（15 字节），
+        // 旧实现 &name[len - 4..] 恰好切在 U+FFFD 内部（字节 9..12）直接 panic。
+        let lossy = String::from_utf8_lossy(b"CTM\xb9\xa4\xbe\xdf");
+        assert_eq!(lossy.len(), 15);
+        assert_eq!(image_stem(&lossy), lossy.as_ref());
+        assert!(!is_self_image_name(&lossy));
+        assert!(!is_workbuddy_image_name(&lossy));
+
+        let with_ext = String::from_utf8_lossy(b"CTM\xb9\xa4\xbe\xdf.EXE");
+        assert_eq!(image_stem(&with_ext), lossy.as_ref());
+        assert_eq!(image_stem("  WorkBuddy-app.EXE  "), "WorkBuddy-app");
+        assert_eq!(image_stem("exe"), "exe");
     }
 
     #[test]
