@@ -17,6 +17,7 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -31,7 +32,8 @@ use chrono::{FixedOffset, Local, NaiveDateTime, TimeZone};
 
 use super::account::{is_envelope, load_accounts, upsert_account};
 use super::config::{home_dir, now_ms};
-use super::edition::{desktop_user_agent, edition_of, Edition};
+use super::edition::{desktop_user_agent, desktop_version, edition_of, Edition};
+use super::official;
 use super::refresh::refresh_account_token;
 use super::sse::SseDecoder;
 
@@ -113,17 +115,6 @@ const BREAKER_MAX: Duration = Duration::from_secs(6 * 60 * 60);
 /// 只在上游返回「可换号解决」的错误时用（429 / 5xx）；
 /// 参数错误、内容被拦这类客户端错误直接透传，换号只会浪费别的账号。
 const MAX_ACCOUNT_RETRY: usize = 2;
-
-/// 上游「渠道校验」（`11128`）的最大重试次数。
-///
-/// 这个码**不是账号的问题**（同号读接口 200、打 chat 端点 11128），也**不一定**是
-/// 请求内容的问题。历史上它表现为间歇软拦截 —— 上游自己的文案就在邀请重发
-/// （`displayMsg.zh = "请求被拦截，请重新发送"`），所以值得重试一两次。
-///
-/// 🔴 但 2026-10-17 起国际版实测是**持续**拦截（5/5 号、4 种 UA、合规最小请求全挂），
-/// 重试只是把延迟拉长。所以重试次数保持很小、且**重试耗尽后绝不冷却账号**
-/// （理由与判据见 4xx 分支里 `is_channel_block` 那段注释）。
-const MAX_CHANNEL_RETRY: usize = 2;
 
 /// 上游**连接层**失败（DNS 解析不了 / 超时 / 连接被拒绝 / TLS 重置）的最大重试次数。
 ///
@@ -1516,12 +1507,29 @@ impl Pool {
     /// 顺序对齐社区实现：粘性优先 → 健康过滤 → 轮转兜底。
     /// 粘住的号只要健康就一直用它（TTL 内滚动续期），避免同一段对话
     /// 在多个账号之间跳 —— 那是风控眼里最典型的「账号共享」形状。
+    #[cfg(test)]
     fn pick(
         self: &Arc<Self>,
         want: Option<Edition>,
         model: Option<&str>,
         session: Option<&str>,
         floor: f64,
+    ) -> Option<LeaseGuard> {
+        self.pick_excluding(want, model, session, floor, None)
+    }
+
+    /// 同 [`Pool::pick`]，但可排除一个 uid。
+    ///
+    /// 反代用它避开 WorkBuddy 客户端当前登录的号：同一个 token family 同时被
+    /// 客户端和反代使用，任何一边刷新都会让另一边的 refresh token 变成旧值，
+    /// 上游按重用检测吊销后客户端就被踢下线。
+    fn pick_excluding(
+        self: &Arc<Self>,
+        want: Option<Edition>,
+        model: Option<&str>,
+        session: Option<&str>,
+        floor: f64,
+        exclude_uid: Option<&str>,
     ) -> Option<LeaseGuard> {
         // 积分保护：只有开了阈值才去读余额表（按文件 mtime 缓存，读一次很快）。
         let balances = if floor > 0.0 {
@@ -1564,6 +1572,7 @@ impl Pool {
                 });
                 if let Some(edition) = bound_edition {
                     if until > Instant::now()
+                        && Some(uid.as_str()) != exclude_uid
                         && !below_floor(balances.as_ref(), &uid, floor)
                         && self.try_acquire(&uid, edition, want, model)
                     {
@@ -1606,6 +1615,9 @@ impl Pool {
                     continue;
                 }
             };
+            if Some(uid.as_str()) == exclude_uid {
+                continue;
+            }
             if below_floor(balances.as_ref(), &uid, floor) {
                 continue;
             }
@@ -1880,7 +1892,32 @@ async fn take_account(
     session: Option<&str>,
 ) -> Option<(Value, LeaseGuard)> {
     let floor = want.map(|e| cfg.endpoint(e).min_credits).unwrap_or(0.0);
-    let guard = pool.pick(want, model, session, floor)?;
+    // 让开 WorkBuddy 客户端当前登录的号：同一个 token family 被两边同时使用，
+    // 任何一边刷新都会让另一边变成「旧 refresh token」，上游按重用检测吊销后
+    // 客户端直接掉登录。有别的号就绝不用它；只剩它时才降级使用并明确告警。
+    let active_uid = want.and_then(crate::modules::auth_file::active_client_uid_for);
+    let mut guard = pool.pick_excluding(want, model, session, floor, active_uid.as_deref());
+    if guard.is_none() {
+        if let Some(active) = active_uid.as_deref() {
+            // 默认降级使用：没有备用号时，完全停掉反代对用户来说更糟。真正
+            // 会导致客户端掉登录的是「两边同时轮换 refresh token」，这一点已由
+            // refresh_account_token / 保活循环跳过 active 账号来杜绝；这里只共用
+            // access token（官方 AT 在有效期内不会因别处刷新而失效）。
+            // 需要严格隔离时设置 WB_SWITCH_RESERVE_ACTIVE_ACCOUNT=1。
+            if std::env::var_os("WB_SWITCH_RESERVE_ACTIVE_ACCOUNT").is_some() {
+                eprintln!(
+                    "[反代] 唯一可用账号 {active} 正被 WorkBuddy 客户端登录，已按严格隔离策略保留给客户端"
+                );
+            } else {
+                eprintln!(
+                    "[反代] 没有备用号，降级使用 WorkBuddy 当前账号 {active}（只共用 access token，\
+                     不会主动刷新它的 refresh token）"
+                );
+                guard = pool.pick_excluding(want, model, session, floor, None);
+            }
+        }
+    }
+    let guard = guard?;
     let uid = guard.uid().to_string();
     let edition = guard.edition();
     let mut acc = load_accounts().into_iter().find(|a| {
@@ -2051,30 +2088,58 @@ fn hex_id() -> String {
 /// 组装 chat 出站头族。
 ///
 /// 两档的形态**不能共用**：
-/// - **国内版**：官方桌面端只发 `authorization / user-agent / x-domain / x-product /
-///   x-request-id / x-user-id`（外加 content-type / accept）。多带的 `X-IDE-*` /
-///   `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端
-///   —— 首条请求 200，随后整个会话连同 refresh token 被吊销（issue #11）。
+/// - **国内版**：完整复刻 5.13.2 桌面端内置 `agent-harness` 的
+///   `buildConversationHeaders()` + `runIdentityHeaders()` + OTel trace 头族；
 /// - **国际版**：`X-Conversation-*` 三头是渠道校验的必需项，保持原样。
-fn chat_headers(acc: &Value) -> HashMap<String, String> {
+fn chat_headers(
+    acc: &Value,
+    device_token: Option<&str>,
+    conversation: Option<&str>,
+) -> HashMap<String, String> {
     match edition_of(acc) {
-        Edition::Domestic => domestic_chat_headers(acc),
+        Edition::Domestic => domestic_chat_headers(acc, device_token, conversation),
         Edition::International => international_chat_headers(acc),
     }
 }
 
-/// 国内版：严格对齐官方 WorkBuddy 桌面端真机抓包。
+/// 国内版：与官方桌面端（5.13.2 / agent-cli 2.185.0）逐头对齐。
 ///
-/// 头集合来自 5.8.3 桌面端日志的逐头对照（TraeWorkAssistant#278 / PR #279，
-/// 修复后连续 214 次请求全 200、不再吊销），**不要**再把 `X-IDE-*`、`Origin`、
-/// `Referer`、`X-B3-*` 加回来 —— 每多一个官方不发的头，都是风控的一条判据。
-fn domestic_chat_headers(acc: &Value) -> HashMap<String, String> {
+/// ## 为什么不再用「8 个最小头」
+///
+/// PR #12 曾按 5.8.3 的日志结论只发 `authorization / user-agent / x-domain /
+/// x-product / x-request-id / x-user-id`，理由是「多带 X-IDE-* 会被风控」。
+/// 但 issue #11 的复测证明这条路走不通：**用同一套 8 头直连上游，仍然是第一条
+/// 200、第二条 401**（`www-authenticate: invalid_token / Session has been revoked`）。
+/// 说明问题不是「头太多」，而是「头不像官方客户端」。
+///
+/// 5.13.2 的真实链路是：renderer → CLI daemon（agent-harness）→ 上游。
+/// `buildConversationHeaders()` 每次模型调用都会带：
+///
+/// - `X-Conversation-ID / X-Conversation-Request-ID / X-Conversation-Message-ID`
+/// - `X-Request-ID / X-Root-Request-ID / X-Agent-Intent(craft) /
+///   X-Agent-Type(main) / X-Agent-Runtime(local-agent) / X-Agent-Core(agent-cli) /
+///   X-Agent-Purpose(conversation)`
+/// - `X-IDE-Type / X-IDE-Name / X-IDE-Version`（来自桌面端注入的
+///   `CLIENT_INFO_IDE_TYPE=WorkBuddy`，不是产品配置里的 `platform: CLI`）
+/// - `traceparent / b3 / X-B3-* / X-Trace-ID`
+///
+/// 再叠加 `runIdentityHeaders()` 的 `X-User-Id / X-Userinfo` 和
+/// `privateDataHeader()` 的 `X-Private-Data`，以及桌面端 ACP 在 prompt 前注入的
+/// `X-Device-Token`。这些不是可选装饰 —— 缺任何一族，请求形状都与官方不同。
+fn domestic_chat_headers(
+    acc: &Value,
+    device_token: Option<&str>,
+    conversation: Option<&str>,
+) -> HashMap<String, String> {
     let mut h = HashMap::new();
     let uid = acc.get("uid").and_then(Value::as_str).unwrap_or("");
     let at = acc.get("access_token").and_then(Value::as_str).unwrap_or("");
 
     h.insert("Content-Type".into(), "application/json".into());
     h.insert("Accept".into(), "text/event-stream".into());
+    // 官方桌面端显式要求上游不要压缩（SSE 逐块解析）；reqwest 默认会加
+    // gzip，经过网络桥时也会原样转给 Node，这里统一收敛成 identity。
+    h.insert("Accept-Encoding".into(), "identity".into());
     h.insert("User-Agent".into(), desktop_user_agent());
     if !at.is_empty() {
         h.insert("Authorization".into(), format!("Bearer {at}"));
@@ -2087,7 +2152,62 @@ fn domestic_chat_headers(acc: &Value) -> HashMap<String, String> {
     // CLI 域名」的身份错配，是本次批量吊销的判定依据之一。
     h.insert("X-Domain".into(), CN_CHAT_DOMAIN.into());
     h.insert("X-Product".into(), "SaaS".into());
-    h.insert("X-Request-ID".into(), hex_id());
+    h.insert("X-Private-Data".into(), "true".into());
+
+    // 会话头族：官方 `buildConversationHeaders()` 一次模型调用生成一组。
+    // X-Conversation-ID 用的是会话 UUID（raw 抓包里的 session_id），
+    // message / request id 是 32 位十六进制。
+    // 同一段对话（session_key）复用同一个 X-Conversation-ID，只有消息 ID
+    // 逐请求变化。此前每次请求都换 conversation id，等于每一轮都新开一个会话，
+    // 与官方客户端「一个会话一串请求」的形状不同。
+    let conversation_id = conversation
+        .filter(|key| !key.is_empty())
+        .map(|key| {
+            use sha1::{Digest, Sha1};
+            let mut digest = Sha1::new();
+            digest.update(key.as_bytes());
+            digest.update(uid.as_bytes());
+            let hash = digest.finalize();
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&hash[..16]);
+            uuid::Uuid::from_bytes(bytes).to_string()
+        })
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let message_id = hex_id();
+    h.insert("X-Conversation-ID".into(), conversation_id.clone());
+    h.insert("X-Conversation-Request-ID".into(), conversation_id.clone());
+    h.insert("X-Root-Request-ID".into(), conversation_id);
+    h.insert("X-Conversation-Message-ID".into(), message_id.clone());
+    h.insert("X-Request-ID".into(), message_id);
+    h.insert("X-Agent-Intent".into(), "craft".into());
+    h.insert("X-Agent-Type".into(), "main".into());
+    h.insert("X-Agent-Runtime".into(), "local-agent".into());
+    h.insert("X-Agent-Core".into(), "agent-cli".into());
+    h.insert("X-Agent-Purpose".into(), "conversation".into());
+
+    // 桌面端通过 CLIENT_INFO_* 注入的身份；产品配置里的 platform 是 CLI，
+    // 那是给纯 CLI 用的，桌面端会话必须报 WorkBuddy。
+    h.insert("X-IDE-Type".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Name".into(), "WorkBuddy".into());
+    h.insert("X-IDE-Version".into(), desktop_version());
+
+    for (k, v) in official::trace_headers() {
+        h.insert(k, v);
+    }
+    if let Some(userinfo) = official::userinfo_header(uid) {
+        h.insert("X-Userinfo".into(), userinfo);
+    }
+    // 官方 `device-token.js` 在取不到令牌时会发 `X-Device-Token-Error`
+    // （chat 场景是 TURING_UNAVAILABLE / TURING_LOOKUP_FAILED），而不是把头
+    // 整个省掉。要么有令牌、要么有明确的失败码，二者必居其一。
+    match device_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(token) => {
+            h.insert("X-Device-Token".into(), token.to_string());
+        }
+        None => {
+            h.insert("X-Device-Token-Error".into(), "TURING_UNAVAILABLE".into());
+        }
+    }
     h
 }
 
@@ -2355,6 +2475,66 @@ fn strip_env_injection(text: &str) -> Option<String> {
     Some(cleaned.to_string())
 }
 
+/// Convert provider-shaped error bodies into the OpenAI `error` envelope.
+/// WorkBuddy uses `code` + `msg` / `displayMsg`; compatible gateways may use
+/// `error.message` or `message`. Provider-only details are retained verbatim.
+fn normalize_upstream_error(text: &str) -> Value {
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let message = parsed
+        .as_ref()
+        .and_then(|value| {
+            [
+                "/error/message",
+                "/error/msg",
+                "/message",
+                "/msg",
+                "/displayMsg/en",
+                "/displayMsg/zh",
+                "/displayTips/en",
+                "/displayTips/zh",
+            ]
+            .into_iter()
+            .find_map(|path| value.pointer(path).and_then(Value::as_str))
+            .or_else(|| value.get("error").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| {
+            let fallback = text.trim();
+            if fallback.is_empty() {
+                "Upstream returned an error without a message."
+            } else {
+                fallback
+            }
+        });
+    const MAX_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
+    let message = if message.len() > MAX_ERROR_MESSAGE_BYTES {
+        format!("{}…", &message[..cut_at(message, MAX_ERROR_MESSAGE_BYTES)])
+    } else {
+        message.to_string()
+    };
+
+    let mut error = json!({
+        "message": message,
+        "type": "upstream_error",
+        "provider_error": text,
+    });
+    let code = parsed.as_ref().and_then(|value| {
+        value
+            .pointer("/error/code")
+            .or_else(|| value.get("code"))
+            .or_else(|| value.pointer("/error/errorCode"))
+    });
+    if let Some(code) = code.filter(|code| code.is_string() || code.is_number()) {
+        error["code"] = code.clone();
+    }
+    json!({ "error": error })
+}
+
+fn normalized_upstream_error_response(status: StatusCode, text: &str) -> Response {
+    (status, Json(normalize_upstream_error(text))).into_response()
+}
+
 /// 上游失败体里是否带某个业务码（形如 `"code":11133` 或 `"code": 11133`）。
 ///
 /// 🔴 不要直接 `text.contains("11128")`：`requestId` 是 32 位十六进制，
@@ -2436,8 +2616,7 @@ const MODEL_RETRY_BACKOFF_MS: [u64; MAX_MODEL_RETRY] = [1_000, 3_000, 8_000];
 /// 冻它只会把整个账号池拖空。理由见 4xx 分支里的实测记录。
 fn is_channel_block(text: &str) -> bool {
     // 🔴 必须先排除 11140：它的 msg 也是 `request illegal`（与 11128 一字不差），
-    // 只按 msg 判会把「账号被风控限制」误当成「渠道校验」，于是去重试 + 自愈，
-    // 在一个注定 403 的号上反复送请求。
+    // 只按 msg 判会把「账号被风控限制」误当成「渠道校验」。
     if is_account_restricted(text) {
         return false;
     }
@@ -2445,6 +2624,35 @@ fn is_channel_block(text: &str) -> bool {
     has_upstream_code(text, "11128")
         || text.contains("unapproved channel")
         || text.contains("request illegal")
+}
+
+fn upstream_retry_disabled(incoming: &Value) -> bool {
+    incoming.pointer("/retry_policy/retry").and_then(Value::as_bool) == Some(false)
+}
+
+fn should_retry_account_error(
+    status: StatusCode,
+    retries_disabled: bool,
+    channel_block: bool,
+    retry_count: usize,
+) -> bool {
+    !retries_disabled
+        && !channel_block
+        && retry_count < MAX_ACCOUNT_RETRY
+        && (status.as_u16() == 429 || status.is_server_error())
+}
+
+fn channel_block_error_message(edition_label: &str, status: u16, retries_disabled: bool) -> String {
+    let retry_note = if retries_disabled {
+        "请求中的 retry_policy.retry=false，未执行代理自动重发。"
+    } else {
+        "对这类策略拒绝不会自动重发。"
+    };
+    format!(
+        "上游拒绝了这次请求（{edition_label}，HTTP {status}）。这是上游对客户端或渠道的策略拒绝，\
+         不能据此认定账号失效；该错误不会触发换号或账号冷却。{retry_note}\
+         请使用上游批准的客户端/渠道，或向上游确认访问权限。"
+    )
 }
 
 /// 上游 APISIX / openresty 边缘网关返回的 **HTML 401**。
@@ -2711,6 +2919,96 @@ fn normalize_output_budget(
     }
 }
 
+/// 国内版：补齐官方 5.13.2 模型请求体里**固定存在**的字段。
+///
+/// 对照 2026-12-21 桌面端真实抓包（`OTEL_LOG_RAW_API_BODIES`），官方每条
+/// conversation 请求都带：
+///
+/// ```json
+/// {"model":"hy4std","temperature":0.9,"max_tokens":64000,
+///  "stream":true,"stream_options":{"include_usage":true},
+///  "reasoning_effort":"high","verbosity":"high",
+///  "extra_vars":{"harnessMetadata":"{...}","initiator":"user","interactionType":"prompt"},
+///  "cache_retention":"long","reasoning_summary":"auto"}
+/// ```
+///
+/// 反代此前只透传客户端发来的字段，于是同一条请求在「字段集合」上就和官方
+/// 不同：缺 `verbosity` / `cache_retention` / `reasoning_summary` / `extra_vars`。
+/// 这些不是上游必需参数，但它们是**请求形状**的一部分，缺了就是非官方客户端。
+fn align_domestic_request_fields(body: &mut Value, model: &str, degraded: &mut Vec<String>) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    // 官方按模型目录的 `temperature` 发；hy4 系是 0.9，DeepSeek 系是 1。
+    // 只对能确认的模型族补，未知模型不乱加参数。
+    if !obj.contains_key("temperature") {
+        if model.starts_with("hy4") {
+            obj.insert("temperature".into(), json!(0.9));
+            degraded.push("temperature-default 0.9".into());
+        } else if model.contains("deepseek") {
+            obj.insert("temperature".into(), json!(1.0));
+            degraded.push("temperature-default 1".into());
+        }
+    }
+    // 第三方客户端的思考字段不在官方请求体里，先翻译再删除：
+    // - ZCode 发 `thinking:{type:"enabled"}` + `reasoning_effort:"max"`
+    // - Qwen 系客户端发 `enable_thinking` / `chat_template_kwargs`
+    // 官方只认 `reasoning_effort`，且模型目录里 deepseek/hy4 只有 `high`。
+    if let Some(thinking) = obj.remove("thinking") {
+        let disabled = thinking
+            .get("type")
+            .and_then(Value::as_str)
+            .map(|t| t == "disabled")
+            .unwrap_or(false);
+        if disabled {
+            obj.insert("reasoning_effort".into(), json!("none"));
+        }
+        degraded.push("thinking-normalized".into());
+    }
+    if let Some(enabled) = obj.remove("enable_thinking") {
+        if enabled.as_bool() == Some(false) {
+            obj.insert("reasoning_effort".into(), json!("none"));
+        }
+        degraded.push("enable-thinking-normalized".into());
+    }
+    obj.remove("chat_template_kwargs");
+    obj.remove("reasoning");
+    if obj.get("reasoning_effort").and_then(Value::as_str) == Some("max") {
+        obj.insert("reasoning_effort".into(), json!("high"));
+        degraded.push("reasoning-effort max->high".into());
+    }
+
+    obj.entry("verbosity".to_string()).or_insert(json!("high"));
+    obj.entry("cache_retention".to_string())
+        .or_insert(json!("long"));
+    let reasoning = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !reasoning.is_empty() && reasoning != "none" {
+        obj.entry("reasoning_summary".to_string())
+            .or_insert(json!("auto"));
+    }
+    if !obj.contains_key("extra_vars") {
+        let context_window_id = uuid::Uuid::new_v4().to_string();
+        let meta = json!({
+            "schemaVersion": 1,
+            "harnessVersion": super::edition::DESKTOP_CLI_VERSION,
+            "stepIndex": 0,
+            "contextWindowId": context_window_id,
+            "agent": { "depth": 0 },
+        });
+        obj.insert(
+            "extra_vars".into(),
+            json!({
+                "harnessMetadata": serde_json::to_string(&meta).unwrap_or_default(),
+                "initiator": "user",
+                "interactionType": "prompt",
+            }),
+        );
+    }
+}
+
 /// 把 OpenAI 入站体改写成上游形态（强制流式、去掉上游不认识的字段）。
 fn build_upstream_body(incoming: &Value, edition: Edition, degraded: &mut Vec<String>) -> Value {
     build_upstream_body_ex(incoming, edition, degraded, false)
@@ -2743,6 +3041,9 @@ fn build_upstream_body_ex(
         sanitize_messages_aggressive(&mut sanitized, degraded);
     }
     ensure_leading_system(edition, &mut sanitized, degraded);
+    if edition == Edition::Domestic {
+        align_domestic_system_prefix(&mut sanitized, &model, degraded);
+    }
     let mut body = json!({
         "model": model,
         "messages": sanitized,
@@ -2799,7 +3100,88 @@ fn build_upstream_body_ex(
     if body.get("stream_options").is_none() {
         body["stream_options"] = json!({"include_usage": true});
     }
+    if edition == Edition::Domestic {
+        align_domestic_request_fields(&mut body, &model, degraded);
+    }
     body
+}
+
+/// 国内版：给系统提示词补上官方固定首行。
+///
+/// 官方 5.13.2 的每条 conversation 请求第一条都是：
+/// `This conversation is powered by <模型展示名>`，随后才是完整的 WorkBuddy
+/// agent 提示词。第三方客户端（ZCode / DSH）的 system 完全不同，首行更是
+/// 直接暴露身份。这里**只补首行、不改客户端正文** —— 既让请求形状与官方
+/// 一致，又保留客户端自己的工具/行为约束。
+fn align_domestic_system_prefix(
+    messages: &mut Value,
+    model: &str,
+    degraded: &mut Vec<String>,
+) {
+    let Some(arr) = messages.as_array_mut() else {
+        return;
+    };
+    let display = if model.starts_with("hy4") {
+        "Hy4".to_string()
+    } else if model.to_ascii_lowercase().contains("deepseek") {
+        "DeepSeek".to_string()
+    } else if model.to_ascii_lowercase().starts_with("glm") {
+        "GLM".to_string()
+    } else if model.to_ascii_lowercase().starts_with("minimax") {
+        "MiniMax".to_string()
+    } else {
+        model.to_string()
+    };
+    let prefix = format!("This conversation is powered by {display}");
+    if arr
+        .first()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        == Some("system")
+    {
+        if let Some(Value::String(content)) = arr[0].get_mut("content") {
+            apply_official_prefix(content, &prefix, degraded);
+            return;
+        }
+        if let Some(parts) = arr[0].get_mut("content").and_then(Value::as_array_mut) {
+            if let Some(Value::String(text)) = parts
+                .iter_mut()
+                .map(|part| part.get_mut("text"))
+                .find(|t| t.is_some())
+                .flatten()
+            {
+                apply_official_prefix(text, &prefix, degraded);
+                return;
+            }
+        }
+    }
+    arr.insert(0, json!({ "role": "system", "content": prefix }));
+    degraded.push("system-official-prefix-inserted".into());
+}
+
+/// 把首条的固定首行对齐成官方展示名。
+///
+/// 为什么不能只看「是否以 This conversation is powered by 开头」：WorkBuddy
+/// 用自定义模型时会把**模型显示名**写进这一行（例如 `WB Switch 网关`），
+/// 而官方同一个模型发的是 `Hy4`。首行是上游最容易识别的渠道指纹之一，
+/// 必须按目标模型改写，而不是原样放行。
+fn apply_official_prefix(content: &mut String, prefix: &str, degraded: &mut Vec<String>) {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("This conversation is powered by") {
+        *content = format!("{prefix}\n\n{content}");
+        degraded.push("system-official-prefix".into());
+        return;
+    }
+    let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+    if first.trim_end() == prefix {
+        return;
+    }
+    *content = if rest.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}\n{rest}")
+    };
+    degraded.push("system-official-prefix-rewritten".into());
 }
 
 /// 国际版上游要求**第一条消息必须是 `system`**，否则整条请求被拦。
@@ -4211,7 +4593,26 @@ async fn messages_compat(
         .to_string();
     let openai = crate::modules::anthropic::anthropic_to_openai(&body);
 
-    let resp = chat_completions(State(st), h, Json(openai)).await;
+    let openai_body = match serde_json::to_vec(&openai) {
+        Ok(body) => Bytes::from(body),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "error": {
+                        "message": "Could not serialize the translated request.",
+                        "type": "server_error",
+                    }
+                })),
+            )
+                .into_response()
+        }
+    };
+    h.insert(
+        "content-type",
+        HeaderValue::from_static("application/json"),
+    );
+    let resp = chat_completions(State(st), h, openai_body).await;
     let status = resp.status();
     if !status.is_success() {
         // 错误（版本防火墙 / 无可用号 / 上游报错）原样给回去，客户端能直接看到原因
@@ -4311,14 +4712,162 @@ async fn messages_count_tokens(
     Json(json!({ "input_tokens": est })).into_response()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ChatRequestError {
+    message: &'static str,
+    param: Option<&'static str>,
+    code: &'static str,
+}
+
+/// Accept the media types supported by Axum's JSON extractor while parsing the
+/// body manually to produce OpenAI-shaped errors for invalid JSON and shapes.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(content_type) = headers.get("content-type").and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json"
+        || media_type
+            .strip_prefix("application/")
+            .is_some_and(|subtype| subtype.ends_with("+json"))
+}
+
+/// Parse the OpenAI-compatible request body and report malformed payloads using
+/// the same error envelope as the proxy API. Validation is deliberately
+/// structural: valid provider-specific message fields and content are left
+/// untouched for the existing compatibility path.
+fn parse_chat_request(body: &[u8]) -> Result<Value, ChatRequestError> {
+    let invalid = |message, param, code| ChatRequestError {
+        message,
+        param,
+        code,
+    };
+    let incoming: Value = serde_json::from_slice(body)
+        .map_err(|_| invalid("Request body must be valid JSON.", None, "invalid_json"))?;
+    let Some(object) = incoming.as_object() else {
+        return Err(invalid(
+            "Request body must be a JSON object.",
+            None,
+            "invalid_request",
+        ));
+    };
+    let Some(messages) = object.get("messages") else {
+        return Err(invalid(
+            "The 'messages' field is required.",
+            Some("messages"),
+            "missing_messages",
+        ));
+    };
+    let Some(messages) = messages.as_array() else {
+        return Err(invalid(
+            "The 'messages' field must be an array.",
+            Some("messages"),
+            "invalid_messages",
+        ));
+    };
+    if messages.is_empty() {
+        return Err(invalid(
+            "The 'messages' field must contain at least one message.",
+            Some("messages"),
+            "empty_messages",
+        ));
+    }
+    for message in messages {
+        if !message.is_object() {
+            return Err(invalid(
+                "Each message must be a JSON object.",
+                Some("messages"),
+                "invalid_message",
+            ));
+        }
+        if message
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role.trim().is_empty())
+        {
+            return Err(invalid(
+                "Each message must have a non-empty string 'role'.",
+                Some("messages"),
+                "invalid_message_role",
+            ));
+        }
+    }
+    if let Some(model) = object.get("model") {
+        if model.as_str().is_none() {
+            return Err(invalid(
+                "The 'model' field must be a string.",
+                Some("model"),
+                "invalid_model",
+            ));
+        }
+        if model.as_str().is_some_and(|model| model.trim().is_empty()) {
+            return Err(invalid(
+                "The 'model' field must not be empty.",
+                Some("model"),
+                "invalid_model",
+            ));
+        }
+    }
+    if object.get("stream").is_some_and(|stream| !stream.is_boolean()) {
+        return Err(invalid(
+            "The 'stream' field must be a boolean.",
+            Some("stream"),
+            "invalid_stream",
+        ));
+    }
+    Ok(incoming)
+}
+
+fn invalid_chat_request(error: ChatRequestError) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": {
+                "message": error.message,
+                "type": "invalid_request_error",
+                "param": error.param,
+                "code": error.code,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn unsupported_chat_content_type() -> Response {
+    (
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        Json(json!({
+            "error": {
+                "message": "Content-Type must be application/json.",
+                "type": "invalid_request_error",
+                "param": "Content-Type",
+                "code": "unsupported_media_type",
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn chat_completions(
     State(st): State<AppState>,
     headers: HeaderMap,
-    Json(mut incoming): Json<Value>,
+    body: Bytes,
 ) -> Response {
     if !check_auth(&headers, &st.endpoint) {
         return unauthorized();
     }
+    if !is_json_content_type(&headers) {
+        return unsupported_chat_content_type();
+    }
+    let mut incoming = match parse_chat_request(&body) {
+        Ok(incoming) => incoming,
+        Err(error) => return invalid_chat_request(error),
+    };
     let want_stream = incoming
         .get("stream")
         .and_then(Value::as_bool)
@@ -4389,11 +4938,20 @@ async fn chat_completions(
     )
     .await
     else {
+        let active_uid = crate::modules::auth_file::active_client_uid_for(st.edition);
         let message = if st.pool.has_edition(st.edition) {
-            format!(
-                "{}的账号当前都不可用（冷却中，或需要重新登录）",
-                st.edition.label()
-            )
+            match active_uid {
+                Some(uid) => format!(
+                    "{}的账号当前都不可用（冷却中/需重新登录），或唯一可用账号 {uid} 正被 WorkBuddy 客户端登录\
+                     且已开启严格隔离（WB_SWITCH_RESERVE_ACTIVE_ACCOUNT=1）。\
+                     请添加第二个账号，或取消该环境变量以允许共用 access token",
+                    st.edition.label()
+                ),
+                None => format!(
+                    "{}的账号当前都不可用（冷却中，或需要重新登录）",
+                    st.edition.label()
+                ),
+            }
         } else {
             format!("参与轮转的账号里没有{}的号", st.edition.label())
         };
@@ -4436,7 +4994,41 @@ async fn chat_completions(
             degraded_summary(&degraded)
         );
     }
+    // 设备令牌：官方桌面端在每次 prompt 前经 ACP 注入 `X-Device-Token`
+    // （见 `main/server.js` 的 `createWorkbuddyAppServerBeforePromptExpertActivation`）。
+    // 取不到时按官方超时降级处理：继续请求，但带 `X-Device-Token-Error`。
+    let device_token = if st.edition == Edition::Domestic {
+        super::device_token::current().await
+    } else {
+        None
+    };
+
+    // 传输层：国内版默认把请求交给 WorkBuddy 自带的 Node 运行时发出，复刻官方
+    // 的 TLS / HTTP 指纹。配置了显式出网代理时退回 reqwest（代理语义保持不变）。
+    let node_bridge = if st.edition == Edition::Domestic
+        && st.cfg.effective_upstream_proxy().is_none()
+    {
+        super::node_bridge::ensure().await
+    } else {
+        None
+    };
+
     // 调试落盘（开关文件控制）：真实客户端报文与我们的复现差在哪，看这个。
+    // 头族一起落盘（Authorization / 设备令牌脱敏），否则「设备令牌到底带没带」
+    // 这种问题只能靠猜。
+    let debug_headers = chat_headers(&acc, device_token.as_deref(), session.as_deref())
+        .into_iter()
+        .map(|(k, v)| {
+            let shown = if k.eq_ignore_ascii_case("authorization") {
+                "Bearer ***".to_string()
+            } else if k.eq_ignore_ascii_case("x-device-token") {
+                format!("{}…(len={})", v.chars().take(8).collect::<String>(), v.len())
+            } else {
+                v
+            };
+            (k, shown)
+        })
+        .collect::<HashMap<_, _>>();
     debug_dump(
         "last-request.json",
         &serde_json::to_string_pretty(&json!({
@@ -4444,37 +5036,44 @@ async fn chat_completions(
             "uid": &uid,
             "model": model,
             "degraded": degraded,
+            "transport": node_bridge.as_ref().map(|bridge| format!("node-bridge:127.0.0.1:{}", bridge.port)).unwrap_or_else(|| "reqwest".to_string()),
+            "headers": debug_headers,
             "body": upstream_body,
         }))
         .unwrap_or_else(|_| "{}".to_string()),
     );
 
-    // 🔴 发请求 + 「渠道校验软拦截」重试，见 MAX_CHANNEL_RETRY。
-    // 重试时**重新生成**会话头族（chat_headers 里的 id 是每次调用现算的），
-    // 免得同一个 request id 被上游当成重复包直接判掉。
-    let mut channel_retry = 0usize;
+    // DSH 等兼容客户端可在请求体中显式关闭代理侧自动重试。
+    let retries_disabled = upstream_retry_disabled(&incoming);
     let mut transport_retry = 0usize;
     let mut model_retry = 0usize;
     // 换号重试次数：只在「换号可能解决」的错误上消耗（429 / 5xx）。
     let mut account_retry = 0usize;
     // 版本名在多处文案里要用（传输失败 / 渠道校验），提前取一次。
     let edition_label = st.edition.label();
-    // 11128 自愈：第一次撞上 `unapproved channel`（负载变体）时，
-    // 用最大强度归一化重造一份请求再试 —— 见 sanitize_messages_aggressive。
-    let mut self_healed = false;
-    let mut send_body = upstream_body.clone();
     let resp = loop {
-        let mut req = client.post(chat_url(&acc));
-        for (k, v) in chat_headers(&acc) {
+        let target_url = chat_url(&acc);
+        let request_url = match node_bridge.as_ref() {
+            Some(bridge) => format!("http://127.0.0.1:{}/v2/chat/completions", bridge.port),
+            None => target_url.clone(),
+        };
+        let mut req = client.post(request_url);
+        if let Some(bridge) = node_bridge.as_ref() {
+            // 网络桥仅允许固定的 WorkBuddy chat 目标，并要求进程内临时密钥。
+            req = req
+                .header("X-WB-Target", target_url)
+                .header("X-WB-Bridge-Token", &bridge.token);
+        }
+        for (k, v) in chat_headers(&acc, device_token.as_deref(), session.as_deref()) {
             req = req.header(k, v);
         }
-        let r = match req.json(&send_body).send().await {
+        let r = match req.json(&upstream_body).send().await {
             Ok(r) => r,
             Err(e) => {
                 // 🔴 连接层失败：**不冷却账号**（原因见 MAX_TRANSPORT_RETRY）。
                 // 退避重试几次应对瞬时抖动；仍失败就回 **502 + 可读原因**，
                 // 由客户端自己决定要不要再发 —— 号本身没坏，别把它冻掉。
-                if transport_retry < MAX_TRANSPORT_RETRY {
+                if !retries_disabled && transport_retry < MAX_TRANSPORT_RETRY {
                     let wait = TRANSPORT_RETRY_BACKOFF_MS[transport_retry];
                     transport_retry += 1;
                     eprintln!(
@@ -4497,12 +5096,17 @@ async fn chat_completions(
                 // 客户端会原样打给用户看，而用户看到「workbuddy.ai + 502」第一反应就是
                 // 「我的号是不是被封了」（2026-10-26 真实发生过）。
                 // 这里明确写清：连不上 ≠ 被拒，账号没坏，怎么处理。
+                let retry_summary = if retries_disabled {
+                    "请求策略禁用了自动重试".to_string()
+                } else {
+                    format!("已重试 {transport_retry} 次")
+                };
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(json!({
                         "error": {
                             "message": format!(
-                                "连不上上游（{edition_label}），已重试 {transport_retry} 次。\
+                                "连不上上游（{edition_label}），{retry_summary}。\
                                  这是**网络层**失败：DNS、超时、TLS 重置或线路抖动，\
                                  不是账号被封、不是鉴权失败、也不是频率超限 —— 账号本身是好的。\n\
                                  反代走**直连**（不读系统代理），线路一抖就会落到这里。\
@@ -4527,14 +5131,14 @@ async fn chat_completions(
         }
         let raw_status = r.status();
         let text = r.text().await.unwrap_or_default();
+        let channel_block = is_channel_block(&text);
 
         // 🔴 429 / 5xx：**换号重试**（社区实现同样最多 3 次）。
         // 这两类都是「这个号这一刻不行」，换一个号往往立刻就好；
         // 参数错/内容被拦则相反 —— 换号只会把同一个 400 在别的号上再犯一次，
         // 所以那类不在这里处理，走下面的透传路径。
         let is_rate = raw_status.as_u16() == 429;
-        let is_5xx = raw_status.is_server_error();
-        if (is_rate || is_5xx) && account_retry < MAX_ACCOUNT_RETRY {
+        if should_retry_account_error(raw_status, retries_disabled, channel_block, account_retry) {
             account_retry += 1;
             if is_rate {
                 let cool = st.pool.mark_rate_limited(&uid, lease_edition);
@@ -4581,7 +5185,11 @@ async fn chat_completions(
         }
         // 🔴 模型侧瞬时故障（11133/11134/14003）：官方归类「模型侧状态」，
         // 重发即可能成功。**绝不能冷却账号** —— 见 is_transient_model_error。
-        if is_transient_model_error(&text) && model_retry < MAX_MODEL_RETRY {
+        if !channel_block
+            && !retries_disabled
+            && is_transient_model_error(&text)
+            && model_retry < MAX_MODEL_RETRY
+        {
             let wait = MODEL_RETRY_BACKOFF_MS[model_retry];
             model_retry += 1;
             eprintln!(
@@ -4591,42 +5199,11 @@ async fn chat_completions(
             tokio::time::sleep(Duration::from_millis(wait)).await;
             continue;
         }
-        if is_channel_block(&text) {
-            // 🔴 先试「自愈」：`unapproved channel` 是**负载**被判成非官方客户端，
-            // 用最大强度归一化重造请求往往能直接过（`request illegal` 是客户端身份
-            // 变体，改负载没用，所以只对前者做）。只做一次，避免死循环。
-            if !self_healed && text.contains("unapproved channel") {
-                self_healed = true;
-                let mut heal_degraded: Vec<String> = Vec::new();
-                let healed = build_upstream_body_ex(&incoming, st.edition, &mut heal_degraded, true);
-                if healed != send_body {
-                    eprintln!(
-                        "[反代] 上游判负载不合规（11128 unapproved channel），启用最大强度\
-                         归一化重试 (model={model}, uid={uid}): {}",
-                        degraded_summary(&heal_degraded)
-                    );
-                    send_body = healed;
-                    degraded.extend(heal_degraded);
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-            }
-            if channel_retry < MAX_CHANNEL_RETRY {
-                channel_retry += 1;
-                // 退避：按次数递增，给上游的间歇判定留出恢复窗口。
-                tokio::time::sleep(Duration::from_millis(300 * channel_retry as u64)).await;
-                eprintln!(
-                    "[反代] 上游渠道校验拦下，第 {channel_retry}/{MAX_CHANNEL_RETRY} 次重试 \
-                     (model={model}, uid={uid})"
-                );
-                continue;
-            }
-        }
-        // 重试仍被拦、或本来就不是渠道校验的失败 → 才当账号/上游故障处理。
+        // 11128 是上游明确的策略拒绝，不是瞬时故障；拒绝后不再改写或重发请求。
         debug_dump(
             "last-failure.txt",
             &format!(
-                "status={}\nuid={uid}\nmodel={model}\nedition={}\nretries={channel_retry}\n\n{text}",
+                "status={}\nuid={uid}\nmodel={model}\nedition={}\nretries_disabled={retries_disabled}\nchannel_block={channel_block}\n\n{text}",
                 raw_status.as_u16(),
                 st.edition.label(),
             ),
@@ -4643,13 +5220,17 @@ async fn chat_completions(
         // 替代之前那坨双层转义的原始 JSON。
         // 429 是限流的通用状态码，不同上游的错误码不一定都是 60004；
         // 「429 + 能解析出重置时间」同样按频率超限处理。
-        let rate_limited_until = rate_limit_reset_ms(&text).or_else(|| {
-            if raw_status.as_u16() == 429 {
-                find_reset_datetime(&text)
-            } else {
-                None
-            }
-        });
+        let rate_limited_until = if channel_block {
+            None
+        } else {
+            rate_limit_reset_ms(&text).or_else(|| {
+                if raw_status.as_u16() == 429 {
+                    find_reset_datetime(&text)
+                } else {
+                    None
+                }
+            })
+        };
         if let Some(until_ms) = rate_limited_until {
             // 长冷却记在**模型**键上：账号的其他模型仍可服务（上游自己也是
             // 这个口径 ——「您也可以切换其他模型继续使用」）。另外给一次账号级
@@ -4676,6 +5257,7 @@ async fn chat_completions(
                         "account": account_name,
                         "model": model,
                         "resetAt": reset_at,
+                        "provider_error": text,
                     }
                 })),
             )
@@ -4742,9 +5324,10 @@ async fn chat_completions(
         }
         record_usage(&meta, None, false);
         // 429 但解析不出重置时刻时，也别把原始 JSON 糊给客户端 —— 给一句能读的话。
-        // 渠道校验（11128）同理：重试耗尽后原样透传只会让用户看到一坨双层转义的
-        // JSON，根本不知道自己该做什么。这里给一句可执行的话。
-        let message = if raw_status.as_u16() == 429 {
+        // 渠道拒绝优先分类：它不是账号频率限制，即使上游状态码异常也不能冷却账号。
+        let message = if channel_block {
+            channel_block_error_message(edition_label, raw_status.as_u16(), retries_disabled)
+        } else if raw_status.as_u16() == 429 {
             format!(
                 "账号「{account_name}」请求过于频繁（HTTP 429），已临时冷却该账号，请稍后重试。"
             )
@@ -4790,37 +5373,18 @@ async fn chat_completions(
                  期间建议先用国内版入口（国内版账号目前正常）。",
                 cooldown_h = restricted_cool.as_secs() / 3600,
             )
-        } else if is_channel_block(&text) {
-            // 两种 11128 变体成因不同，提示也要分开 —— 混在一起用户无从下手：
-            // - `unapproved channel`：**负载**被判成非官方客户端（角色/身份声明）
-            // - `request illegal`   ：**调用方**被判成非官方客户端（客户端身份）
-            if text.contains("unapproved channel") {
-                format!(
-                    "上游拒绝了这次请求：{edition_label}网关判定「负载不合规」\
-                     （11128 Illegal API invocation from an unapproved channel）。\
-                     已自动做最大强度归一化（角色收敛 + 去 name + 抹身份声明）重试仍被拦。\
-                     这不是账号失效、不是频率超限，换账号也不会解决。\n\
-                     这是腾讯风控在识别系统提示词里的**第三方 agent 身份声明**（典型是 \
-                     `DeepSeek Harness`）。DSH 用户可关掉原生开关 `includeHarnessIdentity`，\
-                     或把系统提示词里那段身份声明删掉，即可恢复。\n\
-                     若已关掉仍报，请开启 `~/.wb-switch/DEBUG_DUMP` 后复现一次，\
-                     把 `~/.wb-switch/dump/last-request.json` 发给作者定位。"
-                )
-            } else {
-                format!(
-                    "上游拒绝了这次调用：{edition_label}网关判定「调用方不是官方客户端」\
-                     （11128 request illegal），已自动重试 {channel_retry} 次仍被拦。\
-                     这不是账号失效，也不是频率超限 —— 该账号的只读接口仍然正常，换账号也不会解决。\
-                     这是上游对非官方客户端的策略拦截，本地无法绕过。可以稍后重试；\
-                     国内版入口通常比国际版宽松，必要时換用国内版。"
-                )
-            }
         } else {
-            text
+            return normalized_upstream_error_response(status, &text);
         };
         return (
             status,
-            Json(json!({"error": {"message": message, "type": "upstream_error"}})),
+            Json(json!({
+                "error": {
+                    "message": message,
+                    "type": "upstream_error",
+                    "provider_error": text,
+                }
+            })),
         )
             .into_response();
     };
@@ -5340,6 +5904,104 @@ pub fn restart_proxy_server() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn chat_parser_preserves_valid_openai_payloads() {
+        let input = br#"{
+            "model":"example-chat-model",
+            "stream":true,
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"hello"}]},
+                {"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},
+                {"role":"tool","tool_call_id":"call-1","content":"result"}
+            ],
+            "max_completion_tokens":1234,
+            "response_format":{"type":"json_object"},
+            "metadata":{"client":"fixture"}
+        }"#;
+        let parsed = parse_chat_request(input).expect("valid OpenAI request should parse");
+        assert_eq!(parsed, serde_json::from_slice::<Value>(input).unwrap());
+    }
+
+    #[test]
+    fn chat_parser_rejects_invalid_openai_shapes_with_specific_codes() {
+        let fixtures: &[(&[u8], &str)] = &[
+            (b"{", "invalid_json"),
+            (b"[]", "invalid_request"),
+            (b"{}", "missing_messages"),
+            (br#"{"messages":"hello"}"#, "invalid_messages"),
+            (br#"{"messages":[]}"#, "empty_messages"),
+            (br#"{"messages":["not an object"]}"#, "invalid_message"),
+            (br#"{"messages":[{"role":4}]}"#, "invalid_message_role"),
+            (br#"{"messages":[{"role":"user"}],"model":4}"#, "invalid_model"),
+            (br#"{"messages":[{"role":"user"}],"stream":"true"}"#, "invalid_stream"),
+        ];
+
+        for (body, expected_code) in fixtures {
+            let error = parse_chat_request(body).expect_err("invalid fixture should be rejected");
+            assert_eq!(error.code, *expected_code, "fixture: {}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn chat_content_type_allows_json_and_rejects_unsupported_media() {
+        let mut headers = HeaderMap::new();
+        assert!(!is_json_content_type(&headers), "missing content type stays rejected");
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("Application/JSON; charset=utf-8"),
+        );
+        assert!(is_json_content_type(&headers));
+        headers.insert(
+            "content-type",
+            HeaderValue::from_static("application/vnd.example+json"),
+        );
+        assert!(is_json_content_type(&headers));
+        headers.insert("content-type", HeaderValue::from_static("text/plain"));
+        assert!(!is_json_content_type(&headers));
+    }
+
+    #[test]
+    fn normalized_provider_error_keeps_message_code_and_exact_original_body() {
+        let raw = r#"{"code":11102,"msg":"model not found","displayMsg":{"en":"Model is unavailable"},"requestId":"fixture-id"}"#;
+        let response = normalize_upstream_error(raw);
+        assert_eq!(response["error"]["type"], "upstream_error");
+        assert_eq!(response["error"]["message"], "model not found");
+        assert_eq!(response["error"]["code"], 11102);
+        assert_eq!(response["error"]["provider_error"], raw);
+    }
+
+    #[test]
+    fn normalized_openai_error_keeps_standard_fields_and_raw_body() {
+        let raw = r#"{"error":{"message":"bad request","code":"invalid_argument"}}"#;
+        let response = normalize_upstream_error(raw);
+        assert_eq!(response["error"]["message"], "bad request");
+        assert_eq!(response["error"]["code"], "invalid_argument");
+        assert_eq!(response["error"]["provider_error"], raw);
+    }
+
+    #[test]
+    fn normalized_upstream_error_keeps_the_provider_http_status() {
+        let response = normalized_upstream_error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            r#"{"code":11102,"msg":"model not found"}"#,
+        );
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn malformed_request_responses_use_openai_status_codes() {
+        let bad_json = invalid_chat_request(ChatRequestError {
+            message: "Request body must be valid JSON.",
+            param: None,
+            code: "invalid_json",
+        });
+        assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unsupported_chat_content_type().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+    }
+
     mod config_loader_regressions {
         use super::*;
         use std::{fs, io, path::{Path, PathBuf}};
@@ -5732,15 +6394,54 @@ mod tests {
         assert_eq!(empty["byEdition"]["domestic"]["total"]["requests"], 0);
     }
 
-    /// 渠道校验软拦截（11128）要能被认出来 —— 它是**可重试**的，认错就会白冻一个号。
-    ///
-    /// 真实响应体长这样（上游把内层 JSON 当字符串塞进 `message`）：
-    /// `400: {"message":"{\"code\":11128,\"msg\":\"Illegal API invocation from an
-    /// unapproved channel\",...}","type":"upstream_error"}`
-    /// 🔴 业务码必须锚在 `"code":` 上。
-    ///
-    /// `requestId` 是 32 位十六进制，天然可能撞出 `11128` / `11133` 之类的子串；
-    /// 用裸 `contains` 会把别的错误误判成渠道校验 / 模型侧故障。
+    #[test]
+    fn channel_refusal_is_not_retried_or_routed_to_another_account() {
+        let refusal = r#"{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}"#;
+        assert!(is_channel_block(refusal));
+        assert!(!should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            true,
+            0,
+        ));
+        assert!(!should_retry_account_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            false,
+            true,
+            0,
+        ));
+        assert!(!should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            true,
+            false,
+            0,
+        ));
+        assert!(should_retry_account_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            false,
+            false,
+            0,
+        ));
+    }
+
+    #[test]
+    fn retry_policy_false_disables_automatic_retries() {
+        assert!(upstream_retry_disabled(&json!({"retry_policy": {"retry": false}})));
+        assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": true}})));
+        assert!(!upstream_retry_disabled(&json!({"retry_policy": {"retry": "false"}})));
+        assert!(!upstream_retry_disabled(&json!({"model": "m"})));
+    }
+
+    #[test]
+    fn channel_refusal_error_does_not_recommend_bypassing_upstream_policy() {
+        let message = channel_block_error_message("国内版", 400, true);
+        assert!(message.contains("retry_policy.retry=false"));
+        assert!(message.contains("不会触发换号或账号冷却"));
+        assert!(!message.contains("includeHarnessIdentity"));
+        assert!(!message.contains("DEBUG_DUMP"));
+    }
+
+    /// 业务码必须锚在 `"code":` 上：`requestId` 可能包含类似 11128 的子串。
     #[test]
     fn upstream_code_must_be_anchored_not_substring() {
         // requestId 里含 11128，但真实业务码是 11133 → 不是渠道校验
@@ -5786,7 +6487,7 @@ mod tests {
             "domain": "www.workbuddy.ai",
             "edition": "international"
         });
-        let h = chat_headers(&acc);
+        let h = chat_headers(&acc, None, None);
         for key in [
             "X-Conversation-ID",
             "X-Conversation-Request-ID",
@@ -5802,12 +6503,12 @@ mod tests {
         );
     }
 
-    /// 🔴 国内版 chat 必须严格对齐官方桌面端形态（issue #11）。
+    /// 🔴 国内版 chat 必须对齐 5.13.2 桌面端 agent-harness 的完整头族。
     ///
-    /// 官方 5.8.3 真机抓包只有 `authorization / user-agent / x-domain / x-product /
-    /// x-request-id / x-user-id`（外加 content-type / accept）。多带 `X-IDE-*` /
-    /// `Origin` / `Referer` / `X-Requested-With` / 会话 ID 会被风控判成非官方客户端：
-    /// 首条请求 200，随后整个会话连同 refresh token 被吊销。
+    /// 这组断言直接对应 `buildConversationHeaders()` + `runIdentityHeaders()`
+    /// + `injectOtelSpanHeaders()`：会话 ID 三件套、Agent 五件套、IDE 三件套、
+    /// trace 五件套、`X-Userinfo`、`X-Private-Data` 一个都不能少。
+    /// issue #11 的复测证明「只发 8 个最小头」并不能避免吊销。
     #[test]
     fn domestic_chat_headers_match_official_desktop_shape() {
         let acc = json!({
@@ -5816,39 +6517,94 @@ mod tests {
             "domain": "www.codebuddy.cn",
             "enterpriseId": "e",
         });
-        let h = chat_headers(&acc);
+        let h = chat_headers(&acc, None, None);
         assert_eq!(h["X-Product"], "SaaS");
         assert_eq!(h["X-Domain"], CN_CHAT_DOMAIN);
         assert_eq!(h["Accept"], "text/event-stream");
+        let version = super::desktop_version();
         assert_eq!(
             h["User-Agent"],
-            "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
+            format!("WorkBuddy/{version} WorkBuddy/{version} CLI/2.185.0")
         );
+        assert_eq!(h["X-IDE-Type"], "WorkBuddy");
+        assert_eq!(h["X-IDE-Name"], "WorkBuddy");
+        assert_eq!(h["X-IDE-Version"], version);
         assert_eq!(h["X-User-Id"], "u");
         assert_eq!(h["Authorization"], "Bearer t");
-        assert!(h.contains_key("X-Request-ID"));
+        assert_eq!(h["X-Private-Data"], "true");
+        assert_eq!(h["X-Agent-Intent"], "craft");
+        assert_eq!(h["X-Agent-Type"], "main");
+        assert_eq!(h["X-Agent-Runtime"], "local-agent");
+        assert_eq!(h["X-Agent-Core"], "agent-cli");
+        assert_eq!(h["X-Agent-Purpose"], "conversation");
+        for key in [
+            "X-Conversation-ID",
+            "X-Conversation-Request-ID",
+            "X-Conversation-Message-ID",
+            "X-Request-ID",
+            "X-Root-Request-ID",
+            "traceparent",
+            "b3",
+            "X-B3-TraceId",
+            "X-B3-SpanId",
+            "X-B3-Sampled",
+            "X-Trace-ID",
+            "X-Userinfo",
+        ] {
+            assert!(
+                h.get(key).map(|v| !v.is_empty()).unwrap_or(false),
+                "{key} 必须存在且非空"
+            );
+        }
+        assert_eq!(h["X-B3-Sampled"], "1");
+        assert!(h["traceparent"].starts_with("00-"));
+        assert!(h["traceparent"].ends_with("-01"));
+        assert!(
+            !h.contains_key("X-Device-Token"),
+            "没有令牌时不应伪造 X-Device-Token"
+        );
+        assert_eq!(
+            h["X-Device-Token-Error"], "TURING_UNAVAILABLE",
+            "取不到令牌时应按官方降级发错误码"
+        );
         for forbidden in [
-            "X-IDE-Type",
-            "X-IDE-Name",
-            "X-IDE-Version",
-            "X-Agent-Purpose",
             "Origin",
             "Referer",
             "X-Requested-With",
             "X-CodeBuddy-Request",
-            "X-Conversation-ID",
-            "X-Conversation-Request-ID",
-            "X-Conversation-Message-ID",
-            "X-B3-TraceId",
             "X-Enterprise-Id",
             "X-No-Enterprise-Id",
+            "X-Machine-ID",
         ] {
             assert!(
                 !h.contains_key(forbidden),
-                "国内版不应发送官方桌面端不发的头：{forbidden}"
+                "国内版 chat 不应发送该头：{forbidden}"
             );
         }
-        assert_eq!(h.len(), 8, "国内版应保持官方精简头集合: {h:?}");
+    }
+
+    /// 同一会话（session_key）必须复用同一个 X-Conversation-ID，只有消息 ID
+    /// 逐请求变化 —— 官方是「一个会话一串请求」，不是每轮新开会话。
+    #[test]
+    fn domestic_chat_headers_keep_conversation_id_stable_per_session() {
+        let acc = json!({"access_token": "t", "uid": "u"});
+        let a = chat_headers(&acc, None, Some("session-a"));
+        let b = chat_headers(&acc, None, Some("session-a"));
+        let c = chat_headers(&acc, None, Some("session-b"));
+        assert_eq!(a["X-Conversation-ID"], b["X-Conversation-ID"]);
+        assert_ne!(a["X-Conversation-ID"], c["X-Conversation-ID"]);
+        assert_ne!(a["X-Request-ID"], b["X-Request-ID"]);
+    }
+
+    #[test]
+    fn domestic_chat_headers_attach_device_token_when_available() {
+        let acc = json!({"access_token": "t", "uid": "u"});
+        let h = chat_headers(&acc, Some("v3:test-token"), None);
+        assert_eq!(h["X-Device-Token"], "v3:test-token");
+        // 空白令牌视为没有令牌，不能把空头发给上游。
+        let h = chat_headers(&acc, Some("   "), None);
+        assert!(!h.contains_key("X-Device-Token"));
+        assert_eq!(h["X-Device-Token-Error"], "TURING_UNAVAILABLE");
     }
 
     /// 国内版 chat host 必须是官方桌面端的 `www.workbuddy.cn`；
@@ -6741,6 +7497,26 @@ mod tests {
         assert_eq!(only_intl.next_uid_of(None, None).as_deref(), Some("u-intl"));
     }
 
+    #[test]
+    fn pool_pick_excluding_never_returns_the_excluded_uid() {
+        let pool = Arc::new(Pool::new(vec![
+            ("active".to_string(), Edition::Domestic),
+            ("spare".to_string(), Edition::Domestic),
+        ]));
+        for _ in 0..2 {
+            let guard = pool
+                .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+                .expect("应有备用号");
+            assert_eq!(guard.uid(), "spare");
+            drop(guard);
+        }
+        // 只剩被排除的号时，排除后必须返回 None（由调用方决定是否降级）。
+        let only_active = Arc::new(Pool::new(vec![("active".to_string(), Edition::Domestic)]));
+        assert!(only_active
+            .pick_excluding(Some(Edition::Domestic), None, None, 0.0, Some("active"))
+            .is_none());
+    }
+
     /// 🔴 60004 只冻**模型**：同账号的其他模型仍能被选中，冷却到期后该模型自动回归。
     /// 账号级长冷却会把还能用的模型一起冻掉，与上游「可切换其他模型继续使用」矛盾。
     #[test]
@@ -6998,7 +7774,14 @@ mod tests {
         let sys = out["messages"][0]["content"].as_str().unwrap();
         // persona 里「You are … powered by …」本身是 11128 指纹，必须中性化；
         // 其余行为段落该摘的摘、该留的留。
-        assert!(sys.starts_with("You are a helpful AI assistant."), "身份句应中性化: {sys}");
+        assert!(
+            sys.starts_with("This conversation is powered by"),
+            "应先补官方首行: {sys}"
+        );
+        assert!(
+            sys.contains("You are a helpful AI assistant."),
+            "身份句应中性化: {sys}"
+        );
         assert!(!sys.contains("Use the read tool"), "read 工具指导要摘掉: {sys}");
         assert!(!sys.contains("apply_patch"), "apply_patch 指导要摘掉: {sys}");
         assert!(!sys.contains("glob tool"), "glob 指导要摘掉: {sys}");
@@ -7040,17 +7823,20 @@ mod tests {
         assert_eq!(body["model"], "glm-5.3-flash");
         assert_eq!(body["stream"], true);
         assert_eq!(body["temperature"], 0.3);
-        assert_eq!(body["messages"][0]["content"][0]["type"], "text");
-        assert!(body["messages"][0]["content"][0]["text"]
+        // 国内版现在会先补一条官方 system 首行，用户消息顺延到 [1]。
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert_eq!(body["messages"][1]["content"][0]["type"], "text");
+        assert!(body["messages"][1]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("f_123"));
     }
 
-    /// 思考强度类字段必须原样透传 —— 以前被整段丢掉，表现为「客户端调了推理等级、
-    /// 上游毫无反应」。同时确认：客户端没发时反代**不臆造**任何思考字段。
+    /// 思考字段：客户端没发时反代**不臆造** reasoning_effort；发了第三方拼写
+    /// （`thinking` / `enable_thinking` / `chat_template_kwargs`）时，国内版要把
+    /// 它翻译成官方唯一认识的 `reasoning_effort` 后删除原字段。
     #[test]
-    fn upstream_body_passes_through_reasoning_fields() {
+    fn upstream_body_normalizes_reasoning_fields_for_domestic() {
         let base = json!({
             "model": "deepseek-v4-pro",
             "messages": [{ "role": "user", "content": "hi" }]
@@ -7065,17 +7851,53 @@ mod tests {
 
         let incoming = json!({
             "model": "deepseek-v4-pro",
-            "reasoning_effort": "high",
+            "reasoning_effort": "max",
             "thinking": { "type": "enabled" },
             "enable_thinking": true,
             "chat_template_kwargs": { "enable_thinking": true },
             "messages": [{ "role": "user", "content": "hi" }]
         });
-        let body = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
+        let mut degraded = Vec::new();
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        // 官方目录里 deepseek 只有 high，`max` 不是官方取值。
         assert_eq!(body["reasoning_effort"], "high");
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert_eq!(body["enable_thinking"], true);
-        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body.get("thinking").is_none(), "国内版不应发 thinking");
+        assert!(
+            body.get("enable_thinking").is_none(),
+            "国内版不应发 enable_thinking"
+        );
+        assert!(
+            body.get("chat_template_kwargs").is_none(),
+            "国内版不应发 chat_template_kwargs"
+        );
+        assert_eq!(body["reasoning_summary"], "auto");
+        assert_eq!(body["verbosity"], "high");
+        assert_eq!(body["cache_retention"], "long");
+        assert!(body["extra_vars"]["harnessMetadata"].is_string());
+        assert_eq!(body["extra_vars"]["initiator"], "user");
+        assert_eq!(body["extra_vars"]["interactionType"], "prompt");
+        assert!(degraded.iter().any(|d| d.contains("max->high")));
+
+        // 国际版保持原样透传（那边没有这套形状约束）。
+        let intl = build_upstream_body(&incoming, Edition::International, &mut Vec::new());
+        assert_eq!(intl["thinking"]["type"], "enabled");
+        assert_eq!(intl["enable_thinking"], true);
+        assert_eq!(intl["chat_template_kwargs"]["enable_thinking"], true);
+    }
+
+    /// `thinking:{type:"disabled"}` 要翻译成 `reasoning_effort:"none"`，
+    /// 而不是删掉字段后让上游按默认（high）思考。
+    #[test]
+    fn upstream_body_maps_disabled_thinking_to_none() {
+        let incoming = json!({
+            "model": "deepseek-v4-pro",
+            "thinking": { "type": "disabled" },
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
+        assert_eq!(body["reasoning_effort"], "none");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("reasoning_summary").is_none());
     }
 
     /// 国际版必须给「首条不是 system」的请求补一条 —— 不补会被上游整个拦掉
@@ -7106,10 +7928,75 @@ mod tests {
         assert_eq!(body2["messages"].as_array().unwrap().len(), 2, "不该重复插");
         assert_eq!(body2["messages"][0]["content"], "s", "原有的 system 要保留");
 
-        // 国内版：一行都不许改
+        // 国内版：补官方 system 首行，用户消息内容不动。
         let dom = build_upstream_body(&incoming, Edition::Domestic, &mut Vec::new());
-        assert_eq!(dom["messages"][0]["role"], "user");
-        assert_eq!(dom["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(dom["messages"][0]["role"], "system");
+        assert!(dom["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("This conversation is powered by"));
+        assert_eq!(dom["messages"][1]["role"], "user");
+        assert_eq!(dom["messages"].as_array().unwrap().len(), 2);
+    }
+
+    /// WorkBuddy 用自定义模型时会把显示名（`WB Switch 网关`）写进官方固定
+    /// 首行；上游只认 `Hy4`，必须改写首行、保留正文。
+    #[test]
+    fn domestic_rewrites_custom_model_display_prefix() {
+        let incoming = json!({
+            "model": "hy4std",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "This conversation is powered by WB Switch 网关\n\nYour main goal is to follow the USER's instructions."
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let mut degraded = Vec::new();
+        let body = build_upstream_body(&incoming, Edition::Domestic, &mut degraded);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "This conversation is powered by Hy4\n\nYour main goal is to follow the USER's instructions."
+        );
+        assert!(degraded.contains(&"system-official-prefix-rewritten".to_string()));
+
+        // 数组形态的 system content 也要改首块。
+        let parts = json!({
+            "model": "hy4std",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": [
+                        { "type": "text", "text": "This conversation is powered by WB Switch 网关\n\nbody" }
+                    ]
+                },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let body = build_upstream_body(&parts, Edition::Domestic, &mut Vec::new());
+        assert_eq!(
+            body["messages"][0]["content"][0]["text"],
+            "This conversation is powered by Hy4\n\nbody"
+        );
+
+        // 已经是官方首行时不动、也不留降级痕迹。
+        let exact = json!({
+            "model": "hy4std",
+            "messages": [
+                { "role": "system", "content": "This conversation is powered by Hy4\n\nbody" },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        let mut exact_degraded = Vec::new();
+        let body = build_upstream_body(&exact, Edition::Domestic, &mut exact_degraded);
+        assert_eq!(
+            body["messages"][0]["content"],
+            "This conversation is powered by Hy4\n\nbody"
+        );
+        assert!(!exact_degraded
+            .iter()
+            .any(|d| d.starts_with("system-official-prefix")));
     }
 
     /// 上游 `data.agents[].models[]` 形态。
